@@ -1,15 +1,16 @@
 # Laravel 13 Sanctum (SPA) + Vue 3 + MariaDB + Nginx Docker 全端範例
 
-本專案使用 Docker Compose 整合前後端分離架構，並透過 **Nginx 統一入口反向代理**，實現基於 **Cookie / Session** 的 Laravel Sanctum SPA 同源驗證模式。
+本專案使用 Docker Compose 整合前後端分離架構，並透過 **Nginx 統一入口反向代理**，實現基於 **Cookie / Session** 的 Laravel Sanctum SPA 同源驗證模式，並整合前後端自動化測試。
 
 ---
 
 ## 技術棧 (Tech Stack)
 
 * **Web Server / Proxy**: Nginx 1.27 (Alpine)
-* **後端 (Backend)**: Laravel 13, Laravel Sanctum, PHP 8.4 FPM, Composer 2
-* **資料庫 (Database)**: MariaDB 11
+* **後端 (Backend)**: Laravel 13, Laravel Sanctum, PHP 8.4 FPM, Composer 2, PHPUnit
+* **資料庫 (Database)**: MariaDB 11 (開發環境)、SQLite `:memory:` (後端自動化測試)
 * **前端 (Frontend)**: Vue 3 (Composition API), Vite, Vue Router, Pinia, Axios, Tailwind CSS v4 (`@tailwindcss/vite`), Yarn 1.x
+* **前端測試**: Vitest, `@vue/test-utils`, `happy-dom`
 * **容器化**: Docker & Docker Compose (`compose.yaml`)
 
 ---
@@ -33,11 +34,23 @@ Nginx (:80)
 my-sanctum-app/
 ├── compose.yaml
 ├── docker/
-│   ├── nginx/default.conf    # Nginx 路由分流設定
-│   ├── php/Dockerfile        # PHP 8.4 + 擴充套件 + Composer
-│   └── node/Dockerfile       # Node 22 + Yarn
-├── backend/                  # Laravel 13 後端專案
-└── frontend/                 # Vue 3 前端專案
+│   ├── nginx/default.conf                    # Nginx 路由分流設定
+│   ├── php/Dockerfile                        # PHP 8.4 + 擴充套件 + Composer
+│   └── node/Dockerfile                       # Node 22 + Yarn
+├── backend/                                  # Laravel 13 後端專案
+│   └── tests/Feature/Api/AuthTest.php        # Sanctum SPA 認證 Feature Test
+└── frontend/                                 # Vue 3 前端專案
+    ├── vitest.config.js                      # Vitest 測試設定
+    └── src/
+        ├── api/axios.js                      # Axios 實例 (withCredentials / withXSRFToken)
+        ├── router/index.js                   # Vue Router + 登入驗證守衛
+        ├── stores/
+        │   ├── auth.js                       # Pinia Auth Store
+        │   └── __tests__/auth.spec.js        # Store 單元測試
+        └── views/
+            ├── HomeView.vue / AboutView.vue
+            ├── LoginView.vue / RegisterView.vue
+            └── __tests__/LoginView.spec.js   # 元件整合測試
 ```
 
 ---
@@ -65,6 +78,37 @@ my-sanctum-app/
 * **Vue Router 導航守衛 (`src/router/index.js`)**：
   * 透過 `authStore.initialized` 確保首次載入或 F5 重新整理時，先呼叫 `GET /api/user` 確認登入狀態。
   * 配合 `meta: { requiresAuth: true }` 與 `meta: { requiresGuest: true }` 自動控制頁面跳轉。
+
+---
+
+## 自動化測試 (Unit & Feature Tests)
+
+### 1. 後端 Feature Test (Laravel + PHPUnit)
+* 測試檔案：`backend/tests/Feature/Api/AuthTest.php`
+* 使用 `RefreshDatabase` 與 `phpunit.xml` 預設的 SQLite `:memory:` 執行，不會影響開發中的 MariaDB 資料。
+* **重要觀念**：測試 `statefulApi()` 路由（如 `/api/login`、`/api/logout`）時，請求必須帶上 `Referer: http://localhost` Header，Sanctum 的 `EnsureFrontendRequestsAreStateful` 才會初始化 Session Store。
+
+```bash
+# 執行所有後端測試
+docker compose exec backend php artisan test
+
+# 只執行認證相關測試
+docker compose exec backend php artisan test --filter=AuthTest
+```
+
+### 2. 前端 Unit & Component Test (Vue 3 + Vitest)
+* 測試工具：`vitest` + `@vue/test-utils` + `happy-dom`
+* `vitest.config.js` 使用 `mergeConfig` 繼承 `./vite.config.js`，並補上 `resolve.alias['@']` 與 `happy-dom` 測試環境。
+* `auth.spec.js`：Mock `@/api/axios`，驗證 Pinia Store 登入、422 錯誤處理與登出狀態變化。
+* `LoginView.spec.js`：搭配 `createMemoryHistory()` 與 `flushPromises()`，驗證表單送出、錯誤訊息顯示與登入成功後的路由跳轉。
+
+```bash
+# 執行一次所有前端測試
+docker compose exec frontend yarn test
+
+# 開啟 Watch 監聽模式（開發時邊改邊測）
+docker compose exec frontend yarn vitest
+```
 
 ---
 
@@ -172,5 +216,9 @@ docker compose exec backend php artisan migrate
 6. **Vite 在 Docker + Nginx 後方的熱更新 (HMR) 與 `@` 別名**
    * `vite.config.js` 需設定 `server: { host: '0.0.0.0', port: 5173, hmr: { clientPort: 80 } }`。
    * 若程式使用 `@/` 路徑引入，需保留 `resolve.alias['@']` 並於修改設定後重啟 `frontend` 容器。
-7. **瀏覽器 DevTools 看到其他 `localhost` Cookie**
+7. **Vitest 無法解析 `@/` 別名與 Vite config 副檔名警告**
+   * `vitest.config.js` 引入設定時需加上副檔名 `./vite.config.js`，並透過 `typeof viteConfig === 'function'` 判斷後在 `vitest.config.js` 內明確補上 `resolve.alias['@']`。
+8. **Laravel Feature Test 出現 `Session store not set on request`**
+   * 測試 Sanctum SPA 路由時需加上 `Referer: http://localhost` Header，才會觸發 `EnsureFrontendRequestsAreStateful` 建立 Session。
+9. **瀏覽器 DevTools 看到其他 `localhost` Cookie**
    * 瀏覽器 Cookie 以「網域」共用（不區分 Port 與專案），同一台電腦過去測試其他 `localhost` 專案留下的 Cookie 會共同顯示，不影響本專案運作。
