@@ -52,5 +52,23 @@ services:
       timeout: 5s
       retries: 5
 
+  e2e:
+    build:
+      context: ./e2e
+      dockerfile: ../docker/playwright/Dockerfile
+    container_name: app_e2e
+    profiles: ["e2e"]
+    network_mode: "service:nginx"
+    ipc: host
+    init: true
+    working_dir: /e2e
+    volumes:
+      - ./e2e:/e2e
+      - /e2e/node_modules
+    depends_on:
+      - nginx
+    command: ["npx", "playwright", "test"]
+
+    
 volumes:
   mariadb_data:
