@@ -1,6 +1,6 @@
 # Laravel 13 Sanctum (SPA) + Vue 3 + MariaDB + Nginx Docker 全端範例
 
-本專案使用 Docker Compose 整合前後端分離架構，並透過 **Nginx 統一入口反向代理**，實現基於 **Cookie / Session** 的 Laravel Sanctum SPA 同源驗證模式，並涵蓋 **Feature Test / Unit Test / E2E Test** 完整測試金字塔。
+本專案使用 Docker Compose 整合前後端分離架構，開發環境透過 **Nginx 統一入口反向代理**，實現基於 **Cookie / Session** 的 Laravel Sanctum SPA 同源驗證模式，並涵蓋 **Feature Test / Unit Test / E2E Test** 完整測試金字塔。
 
 ---
 
@@ -16,9 +16,9 @@
 
 ---
 
-## 系統架構與請求流程
+## 系統架構與請求流程（開發環境：Nginx 同源代理）
 
-透過 Nginx 統一監聽 `http://localhost` (Port 80)，讓前後端處於**完全同源 (Same-Origin)** 環境，避免瀏覽器跨網域阻擋 Cookie 或頻繁觸發 CORS Preflight：
+開發階段透過 Nginx 統一監聽 `http://localhost` (Port 80)，讓前後端處於**完全同源 (Same-Origin)** 環境，無需設定 CORS 即可收發 Cookie：
 
 ```text
 瀏覽器 / Playwright Chromium (http://localhost)
@@ -55,6 +55,7 @@ my-sanctum-app/
 │           └── __tests__/LoginView.spec.js   # 元件整合測試
 └── e2e/                                      # Playwright E2E 端對端測試專案
     ├── .dockerignore
+    ├── .gitignore                            # 忽略 node_modules、test-results、playwright-report
     ├── package.json
     ├── playwright.config.js
     └── tests/
@@ -86,6 +87,81 @@ my-sanctum-app/
 * **Vue Router 導航守衛 (`src/router/index.js`)**：
   * 透過 `authStore.initialized` 確保首次載入或 F5 重新整理時，先呼叫 `GET /api/user` 確認登入狀態。
   * 配合 `meta: { requiresAuth: true }` 與 `meta: { requiresGuest: true }` 自動控制頁面跳轉。
+
+---
+
+## 正式環境：前後端分網域部署注意事項
+
+若未來上線要將前端與後端拆開部署（例如前端在 `https://app.example.com`、後端 API 在 `https://api.example.com`），架構會從「同源」變成「跨來源」，**務必檢查以下 5 項設定**：
+
+### 1. 主網域限制（極重要）
+* Sanctum SPA 的 Cookie / Session 驗證機制**必須共用同一個主網域（Top-Level Domain）**，例如 `app.example.com` 與 `api.example.com`（它們同屬 `example.com`，瀏覽器判定為 Same-Site）。
+* **如果主網域完全不同**（例如 `frontend.com` 與 `backend.net`），Chrome 與 Safari 會將其視為「第三方 Cookie」而直接封鎖；該情境應改用 Sanctum 的 **API Token (Bearer Token)** 模式，而非 Cookie/Session。
+
+### 2. 後端釋出並設定 CORS (`backend/config/cors.php`)
+開發環境靠 Nginx 同源代理沒用到 CORS，分網域後必須執行指令釋出設定檔：
+```bash
+docker compose exec backend php artisan config:publish cors
+```
+修改 `backend/config/cors.php`：
+```php
+return [
+    'paths' => ['api/*', 'sanctum/csrf-cookie'],
+    'allowed_methods' => ['*'],
+    // supports_credentials 為 true 時不能寫 '*'，必須指定明確的前端網址
+    'allowed_origins' => [env('FRONTEND_URL', 'https://app.example.com')],
+    'allowed_headers' => ['*'],
+    // ★ 必須為 true，否則瀏覽器在跨網域請求時不會收發 Session / XSRF Cookie
+    'supports_credentials' => true,
+];
+```
+
+### 3. 後端正式環境 `.env` 調整
+```env
+APP_URL=https://api.example.com
+FRONTEND_URL=https://app.example.com
+
+# 填入「前端」的網域（不含 https://）
+SANCTUM_STATEFUL_DOMAINS=app.example.com
+
+# ★ 前面一定要加上點 (.)，讓所有子網域共用 Session Cookie
+SESSION_DOMAIN=.example.com
+
+# 正式環境走 HTTPS 時務必開啟，確保 Cookie 僅透過加密連線傳送
+SESSION_SECURE_COOKIE=true
+SESSION_SAME_SITE=lax
+```
+
+### 4. 若後端前方有反向代理 / 負載平衡器 (Cloudflare / Nginx / AWS ALB)
+當 SSL 憑證終止在前端代理層、後方 PHP 容器走 HTTP 時，Laravel 可能會誤判目前不是 HTTPS 而無法正確設定 Secure Cookie。需在 `backend/bootstrap/app.php` 加上信任代理：
+```php
+->withMiddleware(function (Middleware $middleware): void {
+    $middleware->statefulApi();
+    $middleware->trustProxies(at: '*'); // 或指定代理伺服器 IP
+})
+```
+
+### 5. 前端 `axios.js` 與靜態檔部署 (`frontend/`)
+* **`src/api/axios.js`** 需改為讀取環境變數（不可再留空字串 `''`，否則會打向前端自己的網域）：
+  ```js
+  const api = axios.create({
+    baseURL: import.meta.env.VITE_API_BASE_URL || '',
+    withCredentials: true,
+    withXSRFToken: true,
+    // ...
+  })
+  ```
+* 新增 `frontend/.env.production`：
+  ```env
+  VITE_API_BASE_URL=https://api.example.com
+  ```
+* 執行 `yarn build` 產出 `dist/` 靜態檔部署，並於靜態伺服器（Nginx / Cloudflare Pages / Vercel）設定 **SPA History Fallback**，避免使用者在 `/about` 或 `/login` 按 F5 重整時出現 404：
+  ```nginx
+  location / {
+      root /var/www/frontend/dist;
+      try_files $uri $uri/ /index.html;
+  }
+  ```
 
 ---
 
